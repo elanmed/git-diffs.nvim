@@ -312,15 +312,7 @@ local get_file_locations_from_diff_type = function(diff_type)
   return file_locations[1], file_locations[2]
 end
 
---- @class ResolveDiffCmdOpts
---- @field diff_type DiffType
---- @field upstream_branch string
-
---- @class RunDiffCmdParams
---- @field diff_type DiffType
---- @field upstream_branch string
-
---- @param opts RunDiffCmdParams
+--- @param opts MultiFileDiffViewOpts
 --- @return vim.async.Task<string?>
 local run_diff_cmd = function(opts)
   local upstream_branch = opts.upstream_branch
@@ -399,7 +391,7 @@ end
 --- @field keymap_bufnrs integer[]
 
 --- @class OpenSingleFileDiffViewParams
---- @field diff_type WorktreeDiffType
+--- @field diff_type DiffType
 --- @field upstream_branch? string
 
 --- @class SingleFileDiffViewOpts
@@ -415,12 +407,8 @@ end
 --- @field diff_tabnr integer
 --- @field edit_tabnr integer
 
---- @class SingleFileDiffViewContext
---- @field rel_filename string
---- @field cursor integer[]
---- @field filetype string
-
-local iter = 0
+local multi_file_iter = 0
+local single_file_iter = 0
 
 --- @type fun(nrs: MultiFileDiffViewNrs, opts: MultiFileDiffViewOpts): vim.async.Task<string[]>
 local populate_multi_file_file_list
@@ -469,11 +457,9 @@ local move_file_list_cursor = function(nrs, direction)
   vim.api.nvim_exec_autocmds("CursorMoved", { buffer = nrs.file_list_bufnr })
 end
 
---- @class RegisterMultiBufferKeymapsOpts
+--- @class RegisterMultiBufferKeymapsOpts : MultiFileDiffViewOpts
 --- @field nrs MultiFileDiffViewNrs
 --- @field bufnr integer
---- @field diff_type DiffType
---- @field upstream_branch string
 
 --- @param opts RegisterMultiBufferKeymapsOpts
 local register_multi_buffer_keymaps = function(opts)
@@ -575,7 +561,6 @@ end
 --- @class ExistingSingleFileDiffView
 --- @field diff_tabnr integer
 --- @field worktree_winnr integer
---- @field worktree_bufnr integer
 --- @field edit_winnr integer
 
 --- @return ExistingMultiFileDiffView?
@@ -598,13 +583,10 @@ local find_single_file_diff_view = function()
       local ok, is_single_file_diff_view =
         pcall(vim.api.nvim_win_get_var, winnr, "git_diffs_single_file_view")
       if ok and is_single_file_diff_view then
-        local worktree_bufnr =
-          vim.api.nvim_win_get_var(winnr, "git_diffs_single_file_worktree_bufnr")
         local edit_winnr = vim.api.nvim_win_get_var(winnr, "git_diffs_single_file_edit_winnr")
         return {
           diff_tabnr = tabnr,
           worktree_winnr = winnr,
-          worktree_bufnr = worktree_bufnr,
           edit_winnr = edit_winnr,
         }
       end
@@ -612,17 +594,30 @@ local find_single_file_diff_view = function()
   end
 end
 
---- @class UpdateDiffViewParams
---- @field diff_type DiffType
---- @field upstream_branch string
+--- @return integer multi_file_iter
+local begin_multi_file_render = function()
+  multi_file_iter = multi_file_iter + 1
+  return multi_file_iter
+end
+
+--- @class UpdateDiffViewParams : MultiFileDiffViewOpts
 --- @field rel_filename string
 
 --- @param nrs MultiFileDiffViewNrs
 --- @param opts UpdateDiffViewParams
 --- @type fun(nrs: MultiFileDiffViewNrs, opts: UpdateDiffViewParams): nil
 local update_diff_view = cb_async(function(nrs, opts)
-  iter = iter + 1
-  local curr_iter = iter
+  if not vim.api.nvim_win_is_valid(nrs.file_list_winnr) then
+    return
+  end
+
+  local file_list_win_vars = vim.w[nrs.file_list_winnr]
+  if file_list_win_vars.git_diffs_multi_file_rel_filename == opts.rel_filename then
+    return
+  end
+  file_list_win_vars.git_diffs_multi_file_rel_filename = opts.rel_filename
+
+  local curr_iter = begin_multi_file_render()
 
   local new_file_location, old_file_location = get_file_locations_from_diff_type(opts.diff_type)
   local filename_bufnr = vim.fn.bufnr(opts.rel_filename, 1)
@@ -635,7 +630,7 @@ local update_diff_view = cb_async(function(nrs, opts)
       rel_filename = opts.rel_filename,
       upstream_branch = opts.upstream_branch,
     }) --[[@as string?]]
-    if curr_iter ~= iter then
+    if curr_iter ~= multi_file_iter then
       return
     end
 
@@ -645,7 +640,7 @@ local update_diff_view = cb_async(function(nrs, opts)
     new_lines = split_file_contents(new_str)
   end
 
-  if curr_iter ~= iter then
+  if curr_iter ~= multi_file_iter then
     return
   end
 
@@ -656,9 +651,11 @@ local update_diff_view = cb_async(function(nrs, opts)
   }) --[[@as string?]]
   ensure_main_loop()
   if
-    curr_iter ~= iter
+    curr_iter ~= multi_file_iter
     or not vim.api.nvim_win_is_valid(nrs.old_winnr)
     or not vim.api.nvim_win_is_valid(nrs.new_winnr)
+    or not vim.api.nvim_buf_is_valid(nrs.old_bufnr)
+    or not vim.api.nvim_buf_is_valid(nrs.new_bufnr)
   then
     return
   end
@@ -812,7 +809,7 @@ local register_multi_file_diff_view_callbacks = function(nrs, opts)
     diff_tabnr = nrs.diff_tabnr,
     winnrs = { nrs.new_winnr, nrs.old_winnr, nrs.file_list_winnr },
     on_close = function()
-      iter = iter + 1
+      multi_file_iter = multi_file_iter + 1
       clear_file_list_navigation_keymaps(nrs)
     end,
   }
@@ -840,34 +837,37 @@ end
 
 --- @class SingleFileDiffViewCloseParams
 --- @field worktree_winnr integer
---- @field worktree_bufnr integer
 --- @field edit_winnr integer
 
 --- @param close_params SingleFileDiffViewCloseParams
 local close_single_file_diff_view = function(close_params)
-  if
-    not vim.api.nvim_win_is_valid(close_params.worktree_winnr)
-    or not vim.api.nvim_buf_is_valid(close_params.worktree_bufnr)
-  then
+  if not vim.api.nvim_win_is_valid(close_params.worktree_winnr) then
     notify(vim.log.levels.WARN, "Single-file diff view is no longer available")
     return
   end
 
+  local worktree_bufnr = vim.api.nvim_win_get_buf(close_params.worktree_winnr)
   local cursor = vim.api.nvim_win_get_cursor(close_params.worktree_winnr)
-  vim.api.nvim_win_set_buf(close_params.worktree_winnr, close_params.worktree_bufnr)
 
-  if
-    vim.api.nvim_win_is_valid(close_params.edit_winnr)
-    and vim.api.nvim_win_get_buf(close_params.edit_winnr) == close_params.worktree_bufnr
-  then
+  if vim.api.nvim_win_is_valid(close_params.edit_winnr) then
+    vim.api.nvim_win_set_buf(close_params.edit_winnr, worktree_bufnr)
     set_cursor(close_params.edit_winnr, cursor)
   end
 
   maybe_close_winnr(close_params.worktree_winnr)
 end
 
---- @return SingleFileDiffViewNrs? nrs
---- @return SingleFileDiffViewContext? context
+--- @param nrs SingleFileDiffViewNrs
+local register_single_file_close_keymap = function(nrs)
+  vim.keymap.set("n", "<Plug>GitDiffsSingleClose", function()
+    close_single_file_diff_view {
+      worktree_winnr = nrs.worktree_winnr,
+      edit_winnr = nrs.edit_winnr,
+    }
+  end, { buffer = nrs.worktree_bufnr })
+end
+
+--- @return SingleFileDiffViewNrs?
 local init_single_file_diff_view_nrs = function()
   if vim.bo.buftype ~= "" then
     notify(vim.log.levels.WARN, "Current buffer buftype is %s", vim.bo.buftype)
@@ -886,7 +886,6 @@ local init_single_file_diff_view_nrs = function()
   end
 
   local cursor = vim.api.nvim_win_get_cursor(0)
-  local filetype = vim.bo.filetype
   local edit_winnr = vim.api.nvim_get_current_win()
   local edit_tabnr = vim.api.nvim_get_current_tabpage()
 
@@ -895,8 +894,8 @@ local init_single_file_diff_view_nrs = function()
 
   local worktree_winnr = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(worktree_winnr, worktree_bufnr)
+  set_cursor(worktree_winnr, cursor)
   vim.api.nvim_win_set_var(worktree_winnr, "git_diffs_single_file_view", true)
-  vim.api.nvim_win_set_var(worktree_winnr, "git_diffs_single_file_worktree_bufnr", worktree_bufnr)
   vim.api.nvim_win_set_var(worktree_winnr, "git_diffs_single_file_edit_winnr", edit_winnr)
   vim.wo[worktree_winnr].winbar = "worktree"
 
@@ -907,7 +906,7 @@ local init_single_file_diff_view_nrs = function()
   })
 
   --- @type SingleFileDiffViewNrs
-  local nrs = {
+  return {
     worktree_bufnr = worktree_bufnr,
     worktree_winnr = worktree_winnr,
     old_bufnr = old_bufnr,
@@ -916,53 +915,118 @@ local init_single_file_diff_view_nrs = function()
     edit_tabnr = edit_tabnr,
     edit_winnr = edit_winnr,
   }
-
-  --- @type SingleFileDiffViewContext
-  local context = {
-    rel_filename = rel_filename,
-    cursor = cursor,
-    filetype = filetype,
-  }
-
-  return nrs, context
 end
 
+--- @return integer single_file_iter
+local begin_single_file_render = function()
+  single_file_iter = single_file_iter + 1
+  return single_file_iter
+end
+
+--- @class RenderSingleFileOldPaneOpts : SingleFileDiffViewOpts
+--- @field rel_filename string
+--- @field filetype string
+
 --- @param nrs SingleFileDiffViewNrs
---- @param context SingleFileDiffViewContext
---- @param opts SingleFileDiffViewOpts
-local load_single_file_diff_view = function(nrs, context, opts)
+--- @param render_iter integer
+--- @param opts RenderSingleFileOldPaneOpts
+--- @return boolean rendered
+local render_single_file_old_pane = function(nrs, render_iter, opts)
   local _, old_file_location = get_file_locations_from_diff_type(opts.diff_type)
   local old_str = vim.async.await(resolve_file_contents {
     file_location = old_file_location,
-    rel_filename = context.rel_filename,
+    rel_filename = opts.rel_filename,
     upstream_branch = opts.upstream_branch,
   }) --[[@as string?]]
   ensure_main_loop()
-  if old_str == nil then
-    maybe_close_winnr(nrs.worktree_winnr)
-    return
+  if
+    render_iter ~= single_file_iter
+    or not vim.api.nvim_win_is_valid(nrs.old_winnr)
+    or not vim.api.nvim_buf_is_valid(nrs.old_bufnr)
+  then
+    return false
   end
 
-  vim.bo[nrs.old_bufnr].filetype = context.filetype
+  if old_str == nil then
+    return false
+  end
 
   local old_lines = split_file_contents(old_str)
+
+  vim.api.nvim_win_call(nrs.old_winnr, vim.cmd.diffoff)
+  vim.api.nvim_win_call(nrs.worktree_winnr, vim.cmd.diffoff)
+
+  vim.bo[nrs.old_bufnr].filetype = opts.filetype
+  vim.bo[nrs.old_bufnr].modifiable = true
   vim.api.nvim_buf_set_lines(nrs.old_bufnr, 0, -1, false, old_lines)
-
-  set_cursor(nrs.old_winnr, context.cursor)
-  set_cursor(nrs.worktree_winnr, context.cursor)
-  vim.api.nvim_set_current_win(nrs.worktree_winnr)
-
   vim.bo[nrs.old_bufnr].modifiable = false
   vim.bo[nrs.old_bufnr].bufhidden = "wipe"
+
   vim.wo[nrs.old_winnr].winbar = old_file_location
   vim.wo[nrs.worktree_winnr].winbar = "worktree"
 
   diffthis(nrs.old_winnr)
   diffthis(nrs.worktree_winnr)
+
+  return true
 end
 
 --- @param nrs SingleFileDiffViewNrs
-local register_single_file_diff_view_callbacks = function(nrs)
+--- @param opts SingleFileDiffViewOpts
+local follow_single_file_diff_view = cb_async(function(nrs, opts)
+  if not vim.api.nvim_win_is_valid(nrs.worktree_winnr) then
+    return
+  end
+
+  local worktree_bufnr = vim.api.nvim_win_get_buf(nrs.worktree_winnr)
+  local worktree_win_vars = vim.w[nrs.worktree_winnr]
+  if worktree_bufnr == worktree_win_vars.git_diffs_single_file_worktree_bufnr then
+    return
+  end
+
+  -- Any buffer change supersedes a render still waiting on `git show`
+  local render_iter = begin_single_file_render()
+
+  local worktree_bufname = vim.api.nvim_buf_get_name(worktree_bufnr)
+  local cwd = vim.uv.cwd()
+  assert(cwd ~= nil)
+  local rel_filename = nil
+  if vim.bo[worktree_bufnr].buftype == "" and worktree_bufname ~= "" then
+    rel_filename = vim.fs.relpath(cwd, worktree_bufname)
+  end
+
+  if rel_filename == nil then
+    -- Nothing to compare against: leave the pane as it is, but do not let a
+    -- later visit to the same buffer skip its refill
+    worktree_win_vars.git_diffs_single_file_worktree_bufnr = nil
+    return
+  end
+
+  worktree_win_vars.git_diffs_single_file_worktree_bufnr = worktree_bufnr
+
+  local rendered = render_single_file_old_pane(nrs, render_iter, {
+    diff_type = opts.diff_type,
+    upstream_branch = opts.upstream_branch,
+    rel_filename = rel_filename,
+    filetype = vim.bo[worktree_bufnr].filetype,
+  })
+  if not rendered or not vim.api.nvim_win_is_valid(nrs.worktree_winnr) then
+    return
+  end
+
+  local previous_bufnr = nrs.worktree_bufnr
+  nrs.worktree_bufnr = worktree_bufnr
+  if previous_bufnr ~= worktree_bufnr and vim.api.nvim_buf_is_valid(previous_bufnr) then
+    pcall(vim.api.nvim_buf_del_keymap, previous_bufnr, "n", "<Plug>GitDiffsSingleClose")
+  end
+  register_single_file_close_keymap(nrs)
+
+  set_cursor(nrs.old_winnr, vim.api.nvim_win_get_cursor(nrs.worktree_winnr))
+end)
+
+--- @param nrs SingleFileDiffViewNrs
+--- @param opts SingleFileDiffViewOpts
+local register_single_file_diff_view_callbacks = function(nrs, opts)
   vim.api.nvim_exec_autocmds("User", {
     pattern = "GitDiffsSingleOpen",
     data = {
@@ -977,15 +1041,23 @@ local register_single_file_diff_view_callbacks = function(nrs)
     group_name = "GitDiffsSingleWinClosed",
     diff_tabnr = nrs.diff_tabnr,
     winnrs = { nrs.worktree_winnr, nrs.old_winnr },
+    on_close = function()
+      single_file_iter = single_file_iter + 1
+      vim.api.nvim_clear_autocmds { group = "GitDiffsSingleFollow" }
+    end,
   }
 
-  vim.keymap.set("n", "<Plug>GitDiffsSingleClose", function()
-    close_single_file_diff_view {
-      worktree_winnr = nrs.worktree_winnr,
-      worktree_bufnr = nrs.worktree_bufnr,
-      edit_winnr = nrs.edit_winnr,
-    }
-  end, { buffer = nrs.worktree_bufnr })
+  vim.api.nvim_create_autocmd({ "BufEnter", "BufWinEnter" }, {
+    group = vim.api.nvim_create_augroup("GitDiffsSingleFollow", { clear = true }),
+    callback = function()
+      if vim.api.nvim_get_current_win() ~= nrs.worktree_winnr then
+        return
+      end
+      follow_single_file_diff_view(nrs, opts)
+    end,
+  })
+
+  register_single_file_close_keymap(nrs)
 end
 
 --- @param opts OpenMultiFileDiffViewParams
@@ -1028,8 +1100,15 @@ end
 --- @param opts OpenSingleFileDiffViewParams
 --- @type fun(opts: OpenSingleFileDiffViewParams): nil
 M.open_single_file_diff_view = cb_async(function(opts)
+  if not is_worktree_diff_type(opts.diff_type) then
+    notify(vim.log.levels.WARN, "Unsupported diff type: %s", opts.diff_type)
+    return
+  end
+
+  local diff_type = opts.diff_type
+  --- @cast diff_type WorktreeDiffType
   local normalized_opts = {
-    diff_type = opts.diff_type,
+    diff_type = diff_type,
     upstream_branch = nonnil(opts.upstream_branch, "master"),
   }
   local existing = find_single_file_diff_view()
@@ -1038,13 +1117,14 @@ M.open_single_file_diff_view = cb_async(function(opts)
     notify(vim.log.levels.INFO, "Single-file diff view is already open")
     return
   end
-  local nrs, context = init_single_file_diff_view_nrs()
-  if nrs == nil or context == nil then
+  local nrs = init_single_file_diff_view_nrs()
+  if nrs == nil then
     notify(vim.log.levels.WARN, "Could not initialize single-file diff view")
     return
   end
-  register_single_file_diff_view_callbacks(nrs)
-  load_single_file_diff_view(nrs, context, normalized_opts)
+  register_single_file_diff_view_callbacks(nrs, normalized_opts)
+  -- entering the worktree window triggers the first refill
+  vim.api.nvim_set_current_win(nrs.worktree_winnr)
 end)
 
 --- @param opts OpenSingleFileDiffViewParams
@@ -1062,7 +1142,6 @@ M.toggle_single_file_diff_view = function(opts)
 
   close_single_file_diff_view {
     worktree_winnr = existing.worktree_winnr,
-    worktree_bufnr = existing.worktree_bufnr,
     edit_winnr = existing.edit_winnr,
   }
 end

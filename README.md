@@ -103,7 +103,9 @@ If the diff view tab already exists, switches to it instead of creating a new on
 
 ### `require("git-diffs").open_single_file_diff_view(opts)`
 
-Open a side-by-side diff for the current worktree buffer, comparing it with the selected older file location. `opts` accepts a worktree diff type and optional `upstream_branch`.
+Open a side-by-side diff for the current worktree buffer, comparing it with the selected older file location. `opts` accepts a worktree diff type and optional `upstream_branch`; any other diff type is refused with a warning.
+
+The view follows the worktree pane: when the window shows a different file buffer (a quickfix jump, `:bnext`, a picker), the old pane is reloaded for that file. Special buffers such as help, terminals, and quickfix windows are ignored.
 
 Invoke `<Plug>GitDiffsSingleClose` to close the view and return to the worktree buffer.
 

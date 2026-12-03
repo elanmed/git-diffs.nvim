@@ -227,6 +227,72 @@ local function open_single_file_diff_view()
   end)
 end
 
+--- @param rel_path string
+--- @param lines string[]
+--- @return integer
+local function create_named_buffer(rel_path, lines)
+  return child.lua_func(function(path, buffer_lines)
+    local bufnr = vim.fn.bufadd(path)
+    vim.fn.bufload(bufnr)
+    vim.bo[bufnr].buftype = ""
+    vim.bo[bufnr].readonly = false
+    vim.bo[bufnr].modifiable = true
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, buffer_lines)
+    return bufnr
+  end, rel_path, lines)
+end
+
+--- @return integer
+local function get_worktree_win()
+  local worktree_win = find_win_by_winbar "worktree"
+  assert(worktree_win ~= nil)
+  return worktree_win
+end
+
+--- @param win_id integer
+--- @return string
+local function get_win_winbar(win_id)
+  return child.lua_func(function(win)
+    return vim.wo[win].winbar
+  end, win_id)
+end
+
+--- @param win_id integer
+--- @return integer | false
+local function get_stored_worktree_bufnr(win_id)
+  return child.lua_func(function(win)
+    return vim.w[win].git_diffs_single_file_worktree_bufnr or false
+  end, win_id)
+end
+
+--- @param win_id integer
+--- @param bufnr integer
+local function switch_window_buffer(win_id, bufnr)
+  child.api.nvim_set_current_win(win_id)
+  child.cmd("buffer " .. bufnr)
+end
+
+--- @return integer
+local function get_system_call_count()
+  return child.lua_func(function()
+    return #rawget(_G, "git_system_calls")
+  end)
+end
+
+--- @param bufnr integer
+--- @return integer
+local function count_single_close_keymaps(bufnr)
+  return child.lua_func(function(buffer)
+    local count = 0
+    for _, map in ipairs(vim.api.nvim_buf_get_keymap(buffer, "n")) do
+      if map.lhs == "<Plug>GitDiffsSingleClose" then
+        count = count + 1
+      end
+    end
+    return count
+  end, bufnr)
+end
+
 local function setup_diff_view_scroll_test()
   local index_lines = {}
   local worktree_lines = {}
@@ -269,9 +335,11 @@ local T = new_set {
       child.restart { "-u", "scripts/minimal_init.lua" }
       child.lua_func(function()
         rawset(_G, "git_system_responses", {})
+        rawset(_G, "git_system_calls", {})
         --- @type fun(command: string[], opts: vim.SystemOpts?, on_exit: fun(result: vim.SystemCompleted)): nil
         local system_mock = function(command, _, on_exit)
           local command_string = table.concat(command, " ")
+          table.insert(rawget(_G, "git_system_calls"), command_string)
           local responses = rawget(_G, "git_system_responses")
           local response = responses[command_string]
           local result = {
@@ -444,6 +512,19 @@ T["diff view"]["emits the selected new-side buffer"] = function()
   end)
   eq(child.lua_get "multi_buffer_event.new_winnr", new_win)
   eq(child.lua_get "multi_buffer_event.new_bufnr", child.fn.bufnr "b.txt")
+end
+
+T["diff view"]["does not re-resolve the selected file on a cursor move within its line"] = function()
+  local _, _, files_win = open_two_file_diff_view()
+  local calls_before = get_system_call_count()
+
+  child.api.nvim_set_current_win(files_win)
+  child.type_keys "l"
+  child.lua_func(function()
+    vim.wait(100)
+  end)
+
+  eq(get_system_call_count(), calls_before)
 end
 
 T["diff view"]["moves the file list from its own buffer"] = function()
@@ -1140,6 +1221,280 @@ line3
     return #child.api.nvim_list_tabpages() == 2
   end)
   eq(#child.api.nvim_list_tabpages(), 2)
+end
+
+T["single-file follow"] = new_set()
+
+T["single-file follow"]["refuses a non-worktree diff type"] = function()
+  setup_single_file_diff_test("single-invalid.txt", { "worktree" }, { stdout = "index snapshot\n" })
+  mock_notify()
+  local tabpage = child.api.nvim_get_current_tabpage()
+
+  child.lua [[M.open_single_file_diff_view { diff_type = "index-head" }]]
+  expect_state(function()
+    return child.lua_func(function()
+      return #rawget(_G, "notifications") == 1
+    end)
+  end)
+
+  local notifications = child.lua_func(function()
+    return rawget(_G, "notifications")
+  end)
+  eq(notifications[1][2], child.lua_get "vim.log.levels.WARN")
+  eq(notifications[1][1], "[git-diffs.nvim]: Unsupported diff type: index-head")
+  eq(#child.api.nvim_list_tabpages(), 1)
+  eq(child.api.nvim_get_current_tabpage(), tabpage)
+end
+
+T["single-file follow"]["follows the buffer in the worktree window"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  mock_read_index_files { ["b.lua"] = "index b\n" }
+  open_single_file_diff_view()
+
+  local b_bufnr = create_named_buffer("b.lua", { "worktree b" })
+  local worktree_win = get_worktree_win()
+  switch_window_buffer(worktree_win, b_bufnr)
+
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil and vim.deep_equal(get_win_lines(index_win), { "index b" })
+  end)
+
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+  eq(get_win_lines(index_win), { "index b" })
+  eq(get_win_winbar(index_win), "index")
+  eq(get_win_winbar(worktree_win), "worktree")
+  eq(child.api.nvim_win_get_buf(worktree_win), b_bufnr)
+  eq(get_stored_worktree_bufnr(worktree_win), b_bufnr)
+end
+
+T["single-file follow"]["follows back to the previous buffer"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  mock_read_index_files { ["b.lua"] = "index b\n" }
+  open_single_file_diff_view()
+  local a_bufnr = child.fn.bufnr "a.lua"
+  local worktree_win = get_worktree_win()
+
+  local b_bufnr = create_named_buffer("b.lua", { "worktree b" })
+  switch_window_buffer(worktree_win, b_bufnr)
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil and vim.deep_equal(get_win_lines(index_win), { "index b" })
+  end)
+
+  switch_window_buffer(worktree_win, a_bufnr)
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil and vim.deep_equal(get_win_lines(index_win), { "index a" })
+  end)
+
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+  eq(get_win_lines(index_win), { "index a" })
+  eq(get_stored_worktree_bufnr(worktree_win), a_bufnr)
+end
+
+T["single-file follow"]["ignores special buffers"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  open_single_file_diff_view()
+  local a_bufnr = child.fn.bufnr "a.lua"
+  local worktree_win = get_worktree_win()
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+
+  local scratch_bufnr = child.lua_func(function()
+    local bufnr = vim.api.nvim_create_buf(false, true)
+    vim.api.nvim_buf_set_lines(bufnr, 0, -1, false, { "scratch" })
+    return bufnr
+  end)
+  switch_window_buffer(worktree_win, scratch_bufnr)
+  child.lua_func(function()
+    vim.wait(200)
+  end)
+
+  eq(child.api.nvim_win_get_buf(worktree_win), scratch_bufnr)
+  eq(get_win_lines(index_win), { "index a" })
+  eq(get_stored_worktree_bufnr(worktree_win), false)
+
+  switch_window_buffer(worktree_win, a_bufnr)
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil and vim.deep_equal(get_win_lines(index_win), { "index a" })
+  end)
+  eq(get_stored_worktree_bufnr(worktree_win), a_bufnr)
+end
+
+T["single-file follow"]["shows the in-buffer message for an unresolvable file"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  mock_system_responses { ["git show :b.lua"] = { code = 128, stderr = "missing path" } }
+  open_single_file_diff_view()
+  mock_notify()
+
+  local b_bufnr = create_named_buffer("b.lua", { "worktree b" })
+  local worktree_win = get_worktree_win()
+  switch_window_buffer(worktree_win, b_bufnr)
+
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil
+      and vim.deep_equal(get_win_lines(index_win), {
+        "[git-diffs.nvim]: could not resolve file: file=b.lua location=index",
+      })
+  end)
+
+  eq(#child.api.nvim_list_tabpages(), 2)
+  eq(child.api.nvim_win_is_valid(worktree_win), true)
+  eq(
+    child.lua_func(function()
+      return rawget(_G, "notifications")
+    end),
+    {}
+  )
+end
+
+T["single-file follow"]["does not reload when the buffer is unchanged"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  open_single_file_diff_view()
+  local a_bufnr = child.fn.bufnr "a.lua"
+  local worktree_win = get_worktree_win()
+  local calls_before = get_system_call_count()
+  local keymaps_before = count_single_close_keymaps(a_bufnr)
+
+  child.api.nvim_set_current_win(worktree_win)
+  child.cmd "wincmd w"
+  child.cmd "wincmd w"
+  child.lua_func(function()
+    vim.wait(200)
+  end)
+
+  eq(keymaps_before, 1)
+  eq(get_system_call_count(), calls_before)
+  eq(count_single_close_keymaps(a_bufnr), keymaps_before)
+end
+
+T["single-file follow"]["keeps the old pane read-only after a refill"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  mock_read_index_files { ["b.lua"] = "index b\n" }
+  open_single_file_diff_view()
+
+  local b_bufnr = create_named_buffer("b.lua", { "worktree b" })
+  local worktree_win = get_worktree_win()
+  switch_window_buffer(worktree_win, b_bufnr)
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil and vim.deep_equal(get_win_lines(index_win), { "index b" })
+  end)
+
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+  local old_bufnr = child.api.nvim_win_get_buf(index_win)
+  eq(
+    child.lua_func(function(bufnr)
+      return { modifiable = vim.bo[bufnr].modifiable, bufhidden = vim.bo[bufnr].bufhidden }
+    end, old_bufnr),
+    { modifiable = false, bufhidden = "wipe" }
+  )
+end
+
+T["single-file follow"]["closes on the followed buffer"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  mock_read_index_files { ["b.lua"] = "index b1\nindex b2\nindex b3\n" }
+  local edit_win = child.api.nvim_get_current_win()
+  open_single_file_diff_view()
+  local worktree_win = get_worktree_win()
+
+  local b_bufnr = create_named_buffer("b.lua", { "worktree b1", "worktree b2", "worktree b3" })
+  child.lua_func(function(bufnr, win)
+    vim.api.nvim_set_current_win(win)
+    vim.cmd("buffer " .. bufnr)
+    vim.api.nvim_win_set_cursor(win, { 3, 2 })
+  end, b_bufnr, worktree_win)
+
+  expect_state(function()
+    local index_win = find_win_by_winbar "index"
+    return index_win ~= nil
+      and vim.deep_equal(get_win_lines(index_win), { "index b1", "index b2", "index b3" })
+  end)
+
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+  eq(child.api.nvim_win_get_cursor(index_win), { 3, 2 })
+
+  child.type_keys "<Plug>GitDiffsSingleClose"
+  expect_state(function()
+    return #child.api.nvim_list_tabpages() == 1
+  end)
+
+  eq(child.api.nvim_win_is_valid(worktree_win), false)
+  eq(child.api.nvim_win_is_valid(edit_win), true)
+  eq(child.api.nvim_get_current_win(), edit_win)
+  eq(child.api.nvim_win_get_buf(edit_win), b_bufnr)
+  eq(child.api.nvim_win_get_cursor(edit_win), { 3, 2 })
+end
+
+T["single-file follow"]["drops a pending refill when the window lands on a special buffer"] = function()
+  setup_single_file_diff_test("a.lua", { "worktree a" }, { stdout = "index a\n" })
+  mock_system_responses { ["git show :b.lua"] = { wait_until_release = true } }
+  child.lua_func(function()
+    rawset(_G, "mock_snapshot_state", {
+      waiting = 0,
+      completed = 0,
+      release = false,
+      snapshot = "index b\n",
+    })
+  end)
+  open_single_file_diff_view()
+  local a_bufnr = child.fn.bufnr "a.lua"
+  local worktree_win = get_worktree_win()
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+
+  local b_bufnr = create_named_buffer("b.lua", { "worktree b" })
+  switch_window_buffer(worktree_win, b_bufnr)
+  expect_state(function()
+    return child.lua_func(function()
+      return rawget(_G, "mock_snapshot_state").waiting > 0
+    end)
+  end)
+
+  local scratch_bufnr = child.lua_func(function()
+    return vim.api.nvim_create_buf(false, true)
+  end)
+  switch_window_buffer(worktree_win, scratch_bufnr)
+
+  child.lua_func(function()
+    rawget(_G, "mock_snapshot_state").release = true
+  end)
+  expect_state(function()
+    return child.lua_func(function()
+      local state = rawget(_G, "mock_snapshot_state")
+      return state.completed == state.waiting
+    end)
+  end)
+  child.lua_func(function()
+    vim.wait(50)
+  end)
+
+  eq(get_win_lines(index_win), { "index a" })
+  eq(get_stored_worktree_bufnr(worktree_win), false)
+end
+
+T["single-file follow"]["opens both panes at the worktree cursor"] = function()
+  setup_single_file_diff_test(
+    "cursor.txt",
+    { "line 1", "line 2", "line 3", "line 4" },
+    { stdout = "old 1\nold 2\nold 3\nold 4\n" }
+  )
+  child.api.nvim_win_set_cursor(0, { 3, 2 })
+
+  open_single_file_diff_view()
+
+  local worktree_win = get_worktree_win()
+  local index_win = find_win_by_winbar "index"
+  assert(index_win ~= nil)
+  eq(child.api.nvim_win_get_cursor(worktree_win), { 3, 2 })
+  eq(child.api.nvim_win_get_cursor(index_win), { 3, 2 })
 end
 
 return T
